@@ -1,0 +1,111 @@
+name: Build Dragon Agent APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  TERMUX_APP_COMMIT: e61a5bec9cb0a4b69476c35d08381a3ab94c6c4d   # termux-app master, 2026-12-20
+  TERMUX_API_TAG: v0.54.1
+  BOOTSTRAP_TAG: bootstrap-2026.12.27-r1%2Bapt.android-7
+  BOOTSTRAP_SHA256: 92cdf1e22687cf116b5d8faac6748c47afc3ebd29ec3d7e8c7502a107aa46554
+  GOOSE_VERSION: v1.64.0
+  OPENCODE_VERSION: 2.6.7
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Unpack dragon-agent.zip (for uploads from a phone)
+        run: if [ -f dragon-agent.zip ]; then unzip -oq dragon-agent.zip -x '.github/*'; fi
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Test the GooseX CLI and build scripts
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Fetch Termux sources
+        run: |
+          git init -q termux-app
+          git -C termux-app fetch -q --depth 1 https://github.com/termux/termux-app "$TERMUX_APP_COMMIT"
+          git -C termux-app checkout -q FETCH_HEAD
+          git clone -q --depth 1 --branch "$TERMUX_API_TAG" https://github.com/termux/termux-api termux-api
+
+      - name: Merge Termux, Termux:API and Dragon
+        run: python3 scripts/patch_termux.py termux-app termux-api overlay
+
+      - name: Build the bootstrap with Python, proot and Termux:API commands
+        run: |
+          curl -fsSL -o base.zip "https://github.com/termux/termux-packages/releases/download/$BOOTSTRAP_TAG/bootstrap-aarch64.zip"
+          echo "$BOOTSTRAP_SHA256  base.zip" | sha256sum -c -
+          # A second copy of our scripts as app assets, so that app updates can refresh them.
+          F=termux-app/app/src/main/assets/dragonfiles
+          mkdir -p "$F/lib/dragon"
+          cp -r rootfs/. "$F/"
+          cp cli/*.py "$F/lib/dragon/"
+          OUT=termux-app/app/src/main/cpp/bootstrap-aarch64.zip
+          python3 scripts/make_bootstrap.py --base base.zip --out "$OUT" \
+            --add rootfs=. --add cli=lib/dragon \
+            python python-pip nodejs-lts npm git proot proot-distro ripgrep termux-api
+          python3 - <<'PY'
+          import hashlib, pathlib, re
+          zip_path = pathlib.Path("termux-app/app/src/main/cpp/bootstrap-aarch64.zip")
+          gradle = pathlib.Path("termux-app/app/build.gradle")
+          digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+          text, n = re.subn(r'(downloadBootstrap\("aarch64", ")[0-9a-f]+', r"\g<1>" + digest, gradle.read_text(), count=1)
+          assert n == 1, "bootstrap checksum line not found"
+          gradle.write_text(text)
+          PY
+
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
+      - name: Bundle Goose, OpenCode and Debian
+        run: |
+          A=termux-app/app/src/main/assets/dragon
+          mkdir -p "$A"
+          curl -fsSL -o "$A/goose.tar.bz2" \
+            "https://github.com/aaif-goose/goose/releases/download/$GOOSE_VERSION/goose-aarch64-unknown-linux-musl.tar.bz2"
+          curl -fsSL -o "$A/opencode.tgz" \
+            "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-$OPENCODE_VERSION.tgz"
+          tar -tjf "$A/goose.tar.bz2" | grep -E '(^|/)goose$'
+          tar -tzf "$A/opencode.tgz" | grep -E '(^|/)opencode$'
+          docker run --platform linux/arm64 --name deb debian:bookworm-slim sh -c \
+            'apt-get update && apt-get install -y --no-install-recommends ca-certificates git ripgrep python3 python3-pip python3-venv nodejs npm && apt-get clean && rm -rf /var/lib/apt/lists/*'
+          docker export deb | gzip -9 > "$A/debian.tgz"
+          ls -lh "$A"
+
+      - name: Build APK
+        working-directory: termux-app
+        env:
+          TERMUX_SPLIT_APKS_FOR_DEBUG_BUILDS: "1"
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "ndk;29.0.14206865" >/dev/null || true
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+          mkdir -p ../out
+          cp app/build/outputs/apk/debug/*arm64-v8a*.apk ../out/dragon-agent-arm64.apk
+          cd ../out && sha256sum dragon-agent-arm64.apk > SHA256SUMS && ls -lh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dragon-agent-apk
+          path: out/
+
+      - name: Publish release
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-$GITHUB_RUN_NUMBER" out/* \
+            --title "Dragon Agent build $GITHUB_RUN_NUMBER" \
+            --notes "Android 7+, 64-bit. Uninstall Termux and Termux:API first."
